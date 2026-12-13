@@ -259,7 +259,10 @@ static void fps_read_current_timer_values();
     #define TG_FREQ_BASE 32000000 //copy from 700D
     #define FPS_TIMER_A_MIN (fps_timer_a_orig)
 #elif defined(CONFIG_7D2)
-    #define TG_FREQ_BASE 32000000 //copy from 5D4 - probably wrong, see forums
+    // Measured: with 32000000, MLV header said 27.978 fps; frame timestamps in
+    // the same clip, and Canon's H.264 in the same mode, both give 29.970.
+    // 32000000 * 29.970 / 27.978.  Only checked in 1080p30.
+    #define TG_FREQ_BASE 34278000
     #define FPS_TIMER_A_MIN (fps_timer_a_orig)
 #elif defined(CONFIG_EOSM)
     #define TG_FREQ_BASE 32000000
