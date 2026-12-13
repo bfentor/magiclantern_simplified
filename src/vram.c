@@ -7,6 +7,7 @@
 #include "property.h"
 #include "propvalues.h"
 #include "bmp.h"
+#include "imgconv.h"
 #include "menu.h"
 #include "shoot.h"
 #include "zebra.h"
@@ -424,6 +425,14 @@ void _update_vram_params()
         vram_lv.width  = hdmi_code >= 5 ? (is_movie_mode() && video_mode_resolution > 0 && video_mode_crop ? 960 : 1920) : EXT_MONITOR_RCA ? 540 : 720;
         vram_lv.height = hdmi_code >= 5 ? (is_movie_mode() && video_mode_fps > 30                          ? 540 : 1080) : EXT_MONITOR_RCA ? (video_system_pal ? 572 : 480) : 480;
     #endif
+    #ifdef CONFIG_7D2
+    // Panel buffers, VGAIMG_VRAMx, are 706560 bytes each == 736 * 480 * 2.
+    // 720 visible, 16 pixels of noise after each line.
+    // Unlike the other D678 cams above, keep os.off_169 etc: in movie mode
+    // the image has black bars, and overlays must not process them.
+    if (!EXT_MONITOR_CONNECTED)
+        vram_lv.width = 736;
+    #endif
     vram_lv.pitch = vram_lv.width * 2;
 #endif
 
@@ -704,11 +713,45 @@ struct vram_info * get_yuv422_hd_vram()
     return &vram_hd;
 }
 
+/* Outside LiveView, the display address may be stale or not initialized
+ * (on 7D2, 0x01000000 is used as a marker for the latter). ML writes a whole
+ * image there, so make sure we know the buffer, and that the image fits.
+ */
+int yuv422_buffer_is_safe(void* buf)
+{
+    if (!buf) return 0;
+
+#ifdef CONFIG_7D2
+    if (lv) return 1;
+
+    static const struct { uint32_t start; uint32_t size; } known[] = {
+        /* panel: VGAIMG_VRAM1-3 */
+        { 0x411DC000,  706560 }, { 0x41288800,  706560 }, { 0x41335000,  706560 },
+        /* external display: IMG_VRAM1-4 */
+        { 0x5F02E000, 4147200 }, { 0x5F422800, 4147200 },
+        { 0x5F817000, 4147200 }, { 0x5FC0B800, 4147200 },
+    };
+
+    uint32_t addr = (uint32_t) CACHEABLE(buf);
+    uint32_t size = vram_lv.pitch * vram_lv.height;
+
+    for (int i = 0; i < COUNT(known); i++)
+    {
+        uint32_t start = (uint32_t) CACHEABLE(known[i].start);
+        if (addr >= start && addr + size <= start + known[i].size)
+            return 1;
+    }
+    return 0;
+#else
+    return 1;
+#endif
+}
+
 void vram_clear_lv()
 {
     struct vram_info * lv_vram = get_yuv422_vram();
-    if (!lv_vram->vram) return;
-    memset(lv_vram->vram, 0, lv_vram->height * lv_vram->pitch);
+    if (!yuv422_buffer_is_safe(lv_vram->vram)) return;
+    yuv422_fill_black(lv_vram->vram, lv_vram->height * lv_vram->pitch);
 }
 
 // those properties may signal a screen layout change

@@ -127,6 +127,14 @@ uint32_t rgb2yuv422(int R, int G, int B)
 #endif
 }
 
+/* Zero is not black on all models: on some, it's bright green */
+void yuv422_fill_black(void* dst, int size)
+{
+    uint32_t* p = dst;
+    for (int i = 0; i < (size + 3) / 4; i++)
+        p[i] = UYVY_BLACK;
+}
+
 void uyvy_split(uint32_t uyvy, int* Y, int* U, int* V)
 {
     *Y = UYVY_GET_AVG_Y(uyvy);

@@ -2285,13 +2285,13 @@ static void FAST raw_preview_color_work(void* raw_buffer, void* lv_buffer, int y
         if (yr <= preview_rect_y || yr >= preview_rect_y + preview_rect_h)
         {
             /* out of range, just fill with black */
-            memset(&lv32[LV(0,y)/4], 0, vram_lv.pitch);
+            yuv422_fill_black(&lv32[LV(0,y)/4], vram_lv.pitch);
             continue;
         }
 
         /* fill left/right borders with black */
-        memset(&lv32[LV(0,y)/4],  0, LV(x1,y) - LV(0,y)/4*4);
-        memset(&lv32[LV(x2,y)/4], 0, LV(0,1) - LV(x2,0)/4*4);
+        yuv422_fill_black(&lv32[LV(0,y)/4], LV(x1,y) - LV(0,y)/4*4);
+        yuv422_fill_black(&lv32[LV(x2,y)/4], LV(0,1) - LV(x2,0)/4*4);
 
         struct raw_pixblock * row = (void*)raw + yr * raw_info.pitch;
 
@@ -2399,13 +2399,13 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
         if (yr <= preview_rect_y || yr >= preview_rect_y + preview_rect_h)
         {
             /* out of range, just fill with black */
-            memset(&lv64[LV(0,y)/8], 0, vram_lv.pitch);
+            yuv422_fill_black(&lv64[LV(0,y)/8], vram_lv.pitch);
             continue;
         }
 
         /* fill left/right borders with black */
-        memset(&lv64[LV(0,y)/8],  0, LV(x1,y) - LV(0,y)/8*8);
-        memset(&lv64[LV(x2,y)/8], 0, LV(0,1) - LV(x2,0)/8*8);
+        yuv422_fill_black(&lv64[LV(0,y)/8], LV(x1,y) - LV(0,y)/8*8);
+        yuv422_fill_black(&lv64[LV(x2,y)/8], LV(0,1) - LV(x2,0)/8*8);
 
         struct raw_pixblock * row = (void*)raw + yr * raw_info.pitch;
 
@@ -2418,6 +2418,7 @@ static void FAST raw_preview_fast_work(void* raw_buffer, void* lv_buffer, int y1
             int c = p->a;
             uint64_t Y = gamma[COERCE(c - black, 0, white-black) >> div];
             Y = (Y << 8) | (Y << 24) | (Y << 40) | (Y << 56);
+            Y |= ((uint64_t) UYVY_BLACK << 32) | UYVY_BLACK;
             int idx = LV(x,y)/8;
             lv64[idx] = Y;
             lv64[idx + vram_lv.pitch/8] = Y;
@@ -2438,6 +2439,15 @@ void FAST raw_preview_fast_ex(void* raw_buffer, void* lv_buffer, int y1, int y2,
 
     if (lv_buffer == (void*)-1)
         lv_buffer = (void*)YUV422_LV_BUFFER_DISPLAY_ADDR;
+
+    if (lv_buffer && !yuv422_buffer_is_safe(lv_buffer))
+    {
+        bmp_printf(FONT_MED, 50, 200,
+            "Can't draw image: unknown buffer %08x (%dx%d)",
+            lv_buffer, vram_lv.width, vram_lv.height
+        );
+        return;
+    }
 
     if (y1 == -1)
         y1 = BM2LV_Y(os.y0);

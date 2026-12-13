@@ -4,10 +4,12 @@
 
 #ifdef CONFIG_DIGIC_678X
 #define UYVY_PACK(u,y1,v,y2) ((u + 0x80) & 0xFF) | (((y1) & 0xFF) << 8) | (((v + 0x80) & 0xFF) << 16) | (((y2) & 0xFF) << 24)
+#define UYVY_BLACK 0x00800080
 #define UYVY_GET_U(uyvy) ((((uyvy)      ) - 0x80) & 0xFF)
 #define UYVY_GET_V(uyvy) ((((uyvy) >> 16) - 0x80) & 0xFF)
 #else
 #define UYVY_PACK(u,y1,v,y2) ((u) & 0xFF) | (((y1) & 0xFF) << 8) | (((v) & 0xFF) << 16) | (((y2) & 0xFF) << 24)
+#define UYVY_BLACK 0x00000000
 #define UYVY_GET_U(uyvy) (((uyvy)       ) & 0xFF)
 #define UYVY_GET_V(uyvy) (((uyvy) >>  16) & 0xFF)
 #endif
@@ -49,6 +51,9 @@ void precompute_yuv2rgb();
 void yuv2rgb(int Y, int U, int V, int* R, int* G, int* B);
 
 uint32_t rgb2yuv422(int R, int G, int B);
+
+/* size in bytes, will be rounded up to a multiple of 4 */
+void yuv422_fill_black(void* dst, int size);
 
 void uyvy_split(uint32_t uyvy, int* Y, int* U, int* V);
 

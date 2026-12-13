@@ -344,3 +344,6 @@ int* get_screen_layout_ptr();
 
 /* check if the YUV buffer is initialized, and print a warning if not */
 void yuv422_buffer_check();
+
+/* 1 if a full image (vram_lv.pitch * vram_lv.height) can be written there */
+int yuv422_buffer_is_safe(void* buf);
