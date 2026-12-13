@@ -104,6 +104,13 @@ static void toggle_disp_mode_menu(void *priv, int delta);
 
 // in movie mode: skip the 16:9 bar when computing overlays
 // in photo mode: compute the overlays on full-screen image
+#ifdef CONFIG_7D2
+// only 640x480 is 4:3; other values for this prop aren't confirmed on this cam
+#define VIDEO_MODE_IS_16_9 (video_mode_resolution != 2)
+#else
+#define VIDEO_MODE_IS_16_9 (video_mode_resolution <= 1)
+#endif
+
 int FAST get_y_skip_offset_for_overlays()
 {
     // in playback mode, and skip 16:9 bars for movies, but cover the entire area for photos
@@ -111,7 +118,7 @@ int FAST get_y_skip_offset_for_overlays()
 
     // in liveview, try not to overlap top and bottom bars
     int off = 0;
-    if (lv && is_movie_mode() && video_mode_resolution <= 1) off = os.off_169;
+    if (lv && is_movie_mode() && VIDEO_MODE_IS_16_9) off = os.off_169;
     int t = get_ml_topbar_pos();
     int b = get_ml_bottombar_pos();
     int mid = os.y0 + (os.y_ex >> 1);
@@ -128,7 +135,7 @@ int FAST get_y_skip_offset_for_histogram()
 
     // in liveview, try not to overlap top and bottom bars
     int off = 0;
-    if (lv && is_movie_mode() && video_mode_resolution <= 1) off = os.off_169;
+    if (lv && is_movie_mode() && VIDEO_MODE_IS_16_9) off = os.off_169;
     return off;
 }
 
@@ -183,7 +190,14 @@ static CONFIG_INT( "global.draw",   global_draw, 3 );
 #define ZEBRAS_IN_QUICKREVIEW (global_draw > 1)
 #define ZEBRAS_IN_LIVEVIEW (global_draw & 1)
 
-static CONFIG_INT( "zebra.draw",    zebra_draw, 1 );
+// New, lightly tested overlays should be opt-in
+#ifdef CONFIG_7D2
+#define OVERLAY_DEFAULT 0
+#else
+#define OVERLAY_DEFAULT 1
+#endif
+
+static CONFIG_INT( "zebra.draw",    zebra_draw, OVERLAY_DEFAULT );
 #ifdef FEATURE_ZEBRA_FAST
 static CONFIG_INT( "zebra.colorspace",    zebra_colorspace,   2 );// luma/rgb/lumafast
 #else
@@ -306,7 +320,12 @@ int nondigic_zoom_overlay_enabled()
 static CONFIG_INT( "focus.peaking", focus_peaking, 0);
 //~ static CONFIG_INT( "focus.peaking.method", focus_peaking_method, 1);
 static CONFIG_INT( "focus.peaking.filter.edges", focus_peaking_filter_edges, 0); // prefer texture details rather than strong edges
-static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 5); // 1%
+#ifdef CONFIG_7D2
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 20); // 2%
+static CONFIG_INT( "focus.peaking.soft", focus_peaking_soft, 1); // soft edges: 0 = show, 1 = hide, 2 = hide, strict
+#else
+static CONFIG_INT( "focus.peaking.thr", focus_peaking_pthr, 5); // 0.5%
+#endif
 static CONFIG_INT( "focus.peaking.color", focus_peaking_color, 7); // R,G,B,C,M,Y,cc1,cc2
 CONFIG_INT( "focus.peaking.grayscale", focus_peaking_grayscale, 0); // R,G,B,C,M,Y,cc1,cc2
 
@@ -362,7 +381,7 @@ static CONFIG_INT( "clear.preview.delay", clearscreen_delay, 1000); // ms
 //~ #define clearscreen (clearscreen_enabled ? clearscreen_mode+1 : 0)
 
 static CONFIG_INT( "spotmeter.size",        spotmeter_size, 5 );
-static CONFIG_INT( "spotmeter.draw",        spotmeter_draw, 1 );
+static CONFIG_INT( "spotmeter.draw",        spotmeter_draw, OVERLAY_DEFAULT );
 static CONFIG_INT( "spotmeter.formula",     spotmeter_formula, 0 ); // 0 percent, 1 IRE AJ, 2 IRE Piers
 static CONFIG_INT( "spotmeter.position",        spotmeter_position, 1 ); // fixed / attached to AF frame
 
@@ -803,7 +822,7 @@ static void FAST draw_zebras_raw_lv()
 {
     if (!raw_update_params()) return;
 
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     uint8_t * const bvram_mirror = get_bvram_mirror();
     if (!bvram_mirror) return;
@@ -1163,7 +1182,8 @@ static int zebra_digic_dirty = 0;
 
 static void draw_zebras( int Z )
 {
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
+    if (!bvram) return;
     int zd = Z && zebra_draw && (lv_luma_is_accurate() || PLAY_OR_QR_MODE) && (zebra_rec || NOT_RECORDING); // when to draw zebras
     if (zd)
     {
@@ -1470,6 +1490,37 @@ static inline int FAST peak_d2xy(const uint8_t* p8)
     return calc_peak(p8, vram_lv.pitch);
 }
 
+#ifdef CONFIG_7D2
+/* The peaking threshold adapts until a fixed percentage of the image is marked.
+ * If little is really in focus, slightly blurred edges get marked as well,
+ * because they are the best ones available.
+ *
+ * Blur spreads the same brightness step over more pixels, so compare the
+ * second derivative with the local contrast (range within +/- 3 pixels).
+ * Their ratio is around 1 for a sharp edge of any contrast, and drops
+ * quickly with blur.
+ */
+static int FAST peak_is_sharp(const uint8_t* p8, int min_ratio_x100)
+{
+    const int pitch = vram_lv.pitch;
+    const int c = p8[0];
+    int lo = c;
+    int hi = c;
+    for (int i = 1; i <= 3; i++)
+    {
+        const int v[4] = { p8[-2*i], p8[2*i], p8[-pitch*i], p8[pitch*i] };
+        for (int j = 0; j < 4; j++)
+        {
+            if (v[j] < lo) lo = v[j];
+            if (v[j] > hi) hi = v[j];
+        }
+    }
+    /* not calc_peak: its result depends on the Filter bias setting */
+    int d2 = ABS(4*c - p8[-2] - p8[2] - p8[-pitch] - p8[pitch]);
+    return d2 * 100 >= (hi - lo) * min_ratio_x100;
+}
+#endif
+
 #ifdef FEATURE_FOCUS_PEAK_DISP_FILTER
 
 //~ static inline int peak_blend_solid(uint32_t* s, int e, int thr) { return 0x4C7F4CD5; }
@@ -1709,7 +1760,7 @@ draw_zebra_and_focus( int Z, int F )
 {
     if (unlikely(!get_global_draw())) return 0;
 
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (unlikely(!bvram)) return 0;
     if (unlikely(!bvram_mirror)) return 0;
     
@@ -1763,7 +1814,12 @@ draw_zebra_and_focus( int Z, int F )
         }
         dirty_pixels_num = 0;
         
+        #ifdef CONFIG_DIGIC_678X
+        // handles the "buffer not initialised" case
+        uint32_t vram = (uint32_t)get_yuv422_vram()->vram;
+        #else
         uint32_t vram = (uint32_t)CACHEABLE(YUV422_LV_BUFFER_DISPLAY_ADDR);
+        #endif
         if (!vram) return 0;
         
         int off = get_y_skip_offset_for_overlays();
@@ -1794,13 +1850,41 @@ draw_zebra_and_focus( int Z, int F )
          */
 
         int n_total = 0;
+
+        #ifdef CONFIG_7D2
+        const int soft_ratio = focus_peaking_soft == 2 ? 80 : focus_peaking_soft == 1 ? 65 : 0;
+        /* for estimating the noise level */
+        uint16_t e_hist[16];
+        memset(e_hist, 0, sizeof(e_hist));
+        int e_count = 0;
+        #endif
+
         if (lv) // fast, realtime
         {
             n_total = ((yEnd - yStart) * (xEnd - xStart)) / 6;
             for(int y = yStart; y < yEnd; y += 3)
             {
                 uint32_t row = vram + BM2LV_R(y);
-                
+
+                #ifdef CONFIG_7D2
+                // A row that is "in focus" nearly end to end isn't picture
+                // detail: it's a border, or garbage next to the image.
+                // Don't let it use up all of the dots. Sample it sparsely first.
+                int row_over = 0;
+                int row_total = 0;
+                for (int x = xStart; x < xEnd; x += 16)
+                {
+                    int e = peak_d2xy((uint8_t *)(row + bm_lv_x_cache[x - BMP_W_MINUS]));
+                    row_total++;
+                    if (e >= thr)
+                        row_over++;
+                    e_hist[MIN(e, COUNT(e_hist) - 1)]++;
+                    e_count++;
+                }
+                if (row_over * 2 > row_total)
+                    continue;
+                #endif
+
                 for (int x = xStart; x < xEnd; x += 2)
                 {
                     p8 = (uint8_t *)(row + bm_lv_x_cache[x - BMP_W_MINUS]);
@@ -1812,6 +1896,10 @@ draw_zebra_and_focus( int Z, int F )
                     {
                         n_over++;
                         if (unlikely(dirty_pixels_num >= MAX_DIRTY_PIXELS)) break; // threshold too low, abort
+                        #ifdef CONFIG_7D2
+                        /* still counted above: hiding soft edges must not lower the threshold */
+                        if (soft_ratio && !peak_is_sharp(p8, soft_ratio)) continue;
+                        #endif
                         focus_found_pixel(x, y, e, thr, bvram);
                     }
                 }
@@ -1845,6 +1933,15 @@ draw_zebra_and_focus( int Z, int F )
 
         //~ bmp_printf(FONT_LARGE, 10, 50, "%d ", thr);
         
+        #ifdef CONFIG_7D2
+        // Close enough to the target (+/- 20%)?  Keep the threshold steady,
+        // constantly hunting around it makes the dots flicker.
+        if (ABS(1000 * n_over / n_total - (int)focus_peaking_pthr) * 5 <= (int)focus_peaking_pthr)
+        {
+            thr_increment = 0;
+        }
+        else
+        #endif
         if (1000 * n_over / n_total > (int)focus_peaking_pthr)
         {
             if (thr_delta > 0) thr_increment++; else thr_increment = 1;
@@ -1858,6 +1955,17 @@ draw_zebra_and_focus( int Z, int F )
 
         thr_increment = COERCE(thr_increment, -5, 5);
         int thr_min = 15;
+        #ifdef CONFIG_7D2
+        if (lv && focus_peaking_soft == 2)
+        {
+            /* Noise looks sharp. Most of an image is usually plain,
+             * so the median is a good estimate of the noise level. */
+            int median = 0;
+            for (int sum = e_hist[0]; sum * 2 < e_count && median < COUNT(e_hist) - 1; )
+                sum += e_hist[++median];
+            thr_min = COERCE(median * 6, 15, 45);
+        }
+        #endif
         thr = COERCE(thr, thr_min, 255);
 
 
@@ -2823,6 +2931,19 @@ struct menu_entry zebra_menus[] = {
                 .unit = UNIT_PERCENT_x10,
                 .help = "How many pixels are considered in focus (percentage).",
             },
+            #ifdef CONFIG_7D2
+            {
+                .name = "Soft edges",
+                .priv = &focus_peaking_soft,
+                .max = 2,
+                .choices = (const char *[]) {"Show", "Hide", "Hide (strict)"},
+                .help  = "What to do with edges that are only roughly in focus.",
+                .help2 = "Show: mark them too. Most dots, works best in low light.\n"
+                         "Hide: only mark edges that are sharp.\n"
+                         "Strict: even sharper, also ignores noise. Fewest dots.\n",
+                .icon_type = IT_DICE,
+            },
+            #endif
             {
                 .name = "Color", 
                 .priv = &focus_peaking_color,
@@ -3017,8 +3138,8 @@ struct menu_entry zebra_menus[] = {
             {
                 .name = "Histogram type",
                 .priv = &hist_type,
-                .update = raw_histo_update,
                 #ifdef FEATURE_RAW_HISTOGRAM
+                .update = raw_histo_update,
                 .max = 3,
                 #else
                 .max = 1,
@@ -4176,7 +4297,12 @@ livev_hipriority_task( void* unused )
             if (falsecolor_draw)
             {
                 if (k % 4 == 0)
+                {
                     BMP_LOCK( if (lv) draw_false_downsampled(); )
+                    #ifdef FEATURE_VRAM_RGBA
+                    ml_refresh_display_needed = 1;
+                    #endif
+                }
             }
             else
             #endif
@@ -4188,6 +4314,13 @@ livev_hipriority_task( void* unused )
                             k % 2 == 1  /* should redraw focus peaking? */
                         ); 
                 )
+
+                #ifdef FEATURE_VRAM_RGBA
+                // we only changed the indexed buffer, ask for it to be shown
+                // (peaking is redrawn every 2nd iteration, see above)
+                if ((focus_peaking && k % 2 == 1) || (zebra_draw && k % 3 == 0))
+                    ml_refresh_display_needed = 1;
+                #endif
             }
         }
 
@@ -4601,7 +4734,7 @@ static void show_overlay()
     }
 
     get_yuv422_vram();
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     
     clrscr();

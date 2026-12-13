@@ -22,6 +22,16 @@
 #define FEATURE_GLOBAL_DRAW
 #define FEATURE_CROPMARKS
 
+// LiveView overlays.  These only read the LV image and draw in ML's own
+// buffer: no property writes, no engio writes.  EXPERIMENTAL, untested on cam.
+#define FEATURE_FOCUS_PEAK
+#define FEATURE_ZEBRA
+#define FEATURE_FALSE_COLOR
+#define FEATURE_SPOTMETER
+#define FEATURE_HISTOGRAM
+#define FEATURE_WAVEFORM
+#define FEATURE_VECTORSCOPE
+
 #define CONFIG_PROP_REQUEST_CHANGE
 #define CONFIG_STATE_OBJECT_HOOKS
 #define CONFIG_LIVEVIEW

@@ -60,7 +60,7 @@ void green_screen_step()
    // uint16_t* bm16 = (uint16_t *) bmp_vram();
    uint8_t* bm_mirror = (uint8_t *) get_bvram_mirror();
 
-   unsigned int average_luma = total_luma / total_pixels;
+   unsigned int average_luma = total_luma / MAX(total_pixels, 1);
    unsigned int high_delta = highest_luma - average_luma;  // used to work out colour scale
    unsigned int low_delta  = average_luma - lowest_luma;   // colour scale for darker pixels
 
@@ -68,8 +68,8 @@ void green_screen_step()
    *   Go through Crop area.  Note highest and lowest luma, average  *   
    ******************************************************************/
 
-    int high_delta_factor = 1024 / high_delta; // replace division with multiplication
-    int low_delta_factor = 1024 / low_delta;
+    int high_delta_factor = 1024 / MAX(high_delta, 1); // replace division with multiplication
+    int low_delta_factor = 1024 / MAX(low_delta, 1);
 
    for(int y = os.y0 + os.off_169; y < os.y_max - os.off_169; y += 2 )
    {

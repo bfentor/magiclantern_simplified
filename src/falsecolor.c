@@ -53,12 +53,13 @@ void draw_false_downsampled( void )
     }
 
     //~ bvram_mirror_init();
-    uint8_t * const bvram = bmp_vram_real();
+    uint8_t * const bvram = bmp_vram_overlay();
     if (!bvram) return;
     uint8_t * const bvram_mirror = get_bvram_mirror();
     if (!bvram_mirror) return;
 
     uint8_t * const lvram = get_yuv422_vram()->vram;
+    if (!lvram) return;
     uint8_t* fc = false_colour[falsecolor_palette];
 
     int off = get_y_skip_offset_for_overlays();

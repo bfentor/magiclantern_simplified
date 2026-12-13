@@ -24,7 +24,11 @@ extern int FAST get_y_skip_offset_for_overlays();
 extern int nondigic_zoom_overlay_enabled();
 
 
+#ifdef CONFIG_7D2
+CONFIG_INT( "hist.draw", hist_draw,  0 ); // lightly tested, make it opt-in
+#else
 CONFIG_INT( "hist.draw", hist_draw,  1 );
+#endif
 #ifdef FEATURE_RAW_HISTOGRAM
 CONFIG_INT( "hist.type", hist_type,  2 );
 #else
