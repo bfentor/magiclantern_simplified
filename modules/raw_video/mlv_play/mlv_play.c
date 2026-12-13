@@ -79,6 +79,7 @@ static unsigned int fps1000 = 0; /* used for RAW playback */
 
 static volatile uint32_t mlv_play_render_abort = 0;
 static volatile uint32_t mlv_play_rendering = 0;
+static volatile uint32_t mlv_play_render_started = 0;
 static volatile uint32_t mlv_play_stopfile = 0;
 
 static CONFIG_INT("play.quality", mlv_play_quality, 0); /* range: 0-1, RAW_PREVIEW_* in raw.h  */
@@ -1477,6 +1478,8 @@ static void mlv_play_render_task(uint32_t priv)
     
     frame_buf_t *buffer_paused = NULL;
     
+    mlv_play_render_started = 1;
+    
     TASK_LOOP
     {
         frame_buf_t *buffer;
@@ -2552,6 +2555,8 @@ static void mlv_play_leave_playback()
     }
     
     vram_clear_lv();
+    clrscr();
+    bmp_set_exclusive_overlay(0);
     exit_play_qr_mode();
 }
 
@@ -2560,11 +2565,27 @@ static void mlv_play_enter_playback()
     /* prepare display */
     NotifyBoxHide();
     enter_play_mode();
+    bmp_set_exclusive_overlay(1);
     
     /* render task is slave and controlled via these variables */
     mlv_play_render_abort = 0;
+    mlv_play_render_started = 0;
     mlv_play_rendering = 1;
     task_create("mlv_play_render", 0x1d, 0x4000, mlv_play_render_task, NULL);
+    
+    /* The number of tasks is limited. If the render task could not be created,
+     * nobody will ever clear mlv_play_rendering, and we would hang on exit. */
+    for (int i = 0; i < 20 && !mlv_play_render_started; i++)
+    {
+        msleep(100);
+    }
+    if (!mlv_play_render_started)
+    {
+        mlv_play_render_abort = 1;
+        mlv_play_rendering = 0;
+        NotifyBox(5000, "mlv_play: can't create task");
+    }
+    
     task_create("mlv_play_osd_task", 0x15, 0x4000, mlv_play_osd_task, 0);
     
     mlv_play_zoom = 0;
