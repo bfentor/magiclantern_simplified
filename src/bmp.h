@@ -37,6 +37,20 @@ extern int bmp_enabled;
 
 extern uint32_t ml_refresh_display_needed;
 
+// Buffer that LiveView overlays (peaking, zebras, false colour) must draw to.
+//
+// With FEATURE_VRAM_RGBA, bmp_vram_real() points into Canon's own buffers,
+// which are not in our indexed format: drawing there corrupts them, and
+// nothing useful is displayed.  ML's indexed buffer is the right target.
+uint8_t *bmp_vram_overlay(void);
+
+// While enabled, and in PLAY mode, ML owns the whole overlay: Canon's graphics
+// are hidden, and erasing (COLOR_EMPTY) really erases.  Needed to animate text
+// over an image; without it, erased pixels keep their old contents, because
+// with FEATURE_VRAM_RGBA we normally skip transparent pixels outside LiveView.
+// Does nothing on cams without FEATURE_VRAM_RGBA, they don't need it.
+void bmp_set_exclusive_overlay(int enable);
+
 /** Returns a pointer to the real BMP vram (or to idle BMP vram) */
 uint8_t * bmp_vram(void);
 

@@ -145,10 +145,27 @@ uint8_t * bmp_vram(void)
     return bmp_buf;
 }
 
+uint8_t *bmp_vram_overlay(void)
+{
+#ifdef FEATURE_VRAM_RGBA
+    if (bmp_vram_indexed == NULL)
+        return NULL;
+    return bmp_vram();
+#else
+    return bmp_vram_real();
+#endif
+}
+
 // 0 = copy BMP to idle
 // 1 = copy idle to BMP
 void bmp_idle_copy(int direction, int fullsize)
 {
+#ifdef FEATURE_VRAM_RGBA
+    // There is only one indexed buffer, and bmp_vram() always returns it.
+    // The real / idle pointers are Canon memory in another format,
+    // copying between them would corrupt it.
+    return;
+#endif
     uint8_t* real = bmp_vram_real();
     uint8_t* idle = bmp_vram_idle();
     ASSERT(real)
@@ -184,6 +201,14 @@ void bmp_idle_copy(int direction, int fullsize)
     }
 }
 
+static volatile int exclusive_overlay = 0;
+
+void bmp_set_exclusive_overlay(int enable)
+{
+    exclusive_overlay = enable;
+    ml_refresh_display_needed = 1;
+}
+
 #ifdef FEATURE_VRAM_RGBA
 
 // XimrExe is used to trigger refreshing the OSD after the RGBA buffer
@@ -191,6 +216,47 @@ void bmp_idle_copy(int direction, int fullsize)
 // but this struct is not yet determined for 200D
 extern int XimrExe(void *);
 extern struct semaphore *winsys_sem;
+
+#if !defined(CONFIG_INSTALLER) && defined(CONFIG_7D2)
+#define FAST_OVERLAY_REFRESH
+
+// Should a refresh replace everything, including Canon's graphics?
+static int overlay_replaces_canon(void)
+{
+    return zebra_should_run() || (exclusive_overlay && PLAY_MODE);
+}
+
+static uint32_t indexed2rgbLUT[RGB_LUT_SIZE]; // defined below
+
+// Convert a block of ML's indexed buffer to RGBA, replacing the destination.
+// Most of the overlay is transparent, so handle 4 such pixels at a time.
+// w must be a multiple of 4; both pitches are in pixels.
+static void __attribute__((optimize("O2")))
+indexed_to_rgba(uint32_t *dst, const uint8_t *src, int w, int h, int pitch)
+{
+    for (int y = 0; y < h; y++, dst += pitch, src += pitch)
+    {
+        const uint32_t *s = (const uint32_t *)src;
+        uint32_t *d = dst;
+        for (int x = 0; x < w; x += 4, d += 4)
+        {
+            uint32_t p = *s++;
+            if (likely(p == 0))
+            {
+                // index 0 is COLOR_EMPTY, fully transparent
+                d[0] = 0; d[1] = 0; d[2] = 0; d[3] = 0;
+                continue;
+            }
+            for (int i = 0; i < 4; i++, p >>= 8)
+            {
+                uint32_t c = p & 0xff;
+                d[i] = indexed2rgbLUT[c < RGB_LUT_SIZE ? c : 4];
+            }
+        }
+    }
+}
+#endif
+
 void refresh_yuv_from_rgb(void)
 {
     // get our indexed buffer, convert into our real rgb buffer
@@ -208,6 +274,25 @@ void refresh_yuv_from_rgb(void)
     }
 
 #if !defined(CONFIG_INSTALLER)
+    #ifdef FAST_OVERLAY_REFRESH
+    if (overlay_replaces_canon())
+    {
+        // Clear before copying: a request made while we copy must not be lost.
+        ml_refresh_display_needed = 0;
+
+        // Without an external display, only the central 720x480 is visible.
+        int off = EXT_MONITOR_CONNECTED ? 0 : BMP_HDMI_OFFSET;
+        int w   = EXT_MONITOR_CONNECTED ? BMPPITCH : 720;
+        int h   = EXT_MONITOR_CONNECTED ? BMP_VRAM_SIZE / BMPPITCH : 480;
+
+        // Overlays are erased then redrawn; the lock stops us from
+        // displaying them half way through.
+        BMP_LOCK( indexed_to_rgba(rgb_data + off, b + off, w, h, BMPPITCH); )
+
+        XimrExe((void *)XIMR_CONTEXT);
+        return;
+    }
+    #endif
     if(zebra_should_run()){
         // always draw our stuff, including full alpha
         for (size_t n = 0; n < BMP_VRAM_SIZE; n++){
@@ -295,7 +380,12 @@ void refresh_yuv_from_rgb_task(void *unused)
         {
             refresh_yuv_from_rgb();
         }
+        #ifdef FAST_OVERLAY_REFRESH
+        // lower latency for LV overlays, but leave CPU time for recording
+        msleep(lv && !RECORDING ? 20 : 50);
+        #else
         msleep(50); // max 20 fps refresh
+        #endif
     }
 }
 
@@ -734,6 +824,11 @@ void clrscr()
     BMP_LOCK( bmp_fill( 0x0, BMP_W_MINUS, BMP_H_MINUS, BMP_TOTAL_WIDTH, BMP_TOTAL_HEIGHT ); )
     #ifdef FEATURE_VRAM_RGBA
     // clear RGBA buffer
+    #ifdef FAST_OVERLAY_REFRESH
+    // If the next refresh replaces everything, wiping the visible buffer
+    // before that only causes flicker.
+    if (!overlay_replaces_canon())
+    #endif
     rgba_buffer_clear();
     #endif
 
