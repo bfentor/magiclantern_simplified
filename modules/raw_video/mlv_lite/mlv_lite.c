@@ -1491,7 +1491,10 @@ void free_buffers()
     /* this buffer is allocated from one of the suites -> nothing to do */
     fullsize_buffers[0] = 0;
 
-    if (fullsize_buffers[1] && raw_info.buffer)
+    /* 7D2: raw_info.buffer is read from the raw EDMAC, which we redirect to
+     * alternate buffers, so it may legitimately differ at the end of a clip.
+     * It's Canon's buffer, we don't free it: nothing to check. */
+    if (fullsize_buffers[1] && raw_info.buffer && !cam_7d2)
     {
         ASSERT(fullsize_buffers[1] == UNCACHEABLE(raw_info.buffer));
     }
