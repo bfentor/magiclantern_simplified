@@ -1,6 +1,8 @@
 // included in zebra.c
 // always use cropmarkS in plural
 
+#include "cropmarks.h"
+
 static void bvram_mirror_clear();
 static void clrscr_mirror();
 
@@ -23,6 +25,33 @@ static int crop_dirty = 0; // redraw cropmarks after some time (unit: 0.1s)
 
 static int cropmarks_x = -1;
 static int cropmarks_y = -1;
+
+/* for photo mode, see set_photo_cropmarks */
+static int photo_crop_w = 0;
+static int photo_crop_h = 0;
+static int photo_crop_style = 0;
+
+static int photo_cropmarks_active()
+{
+    return photo_crop_w && photo_crop_h && lv && !is_movie_mode();
+}
+
+/* current frame, as (first << 16) | last, or -1 if not set */
+static int cropmarks_get_x()
+{
+    if (!photo_cropmarks_active()) return cropmarks_x;
+    int w = MIN(os.x_ex, os.y_ex * photo_crop_w / photo_crop_h);
+    int x = os.x0 + (os.x_ex - w) / 2;
+    return (x << 16) | (x + w - 1);
+}
+
+static int cropmarks_get_y()
+{
+    if (!photo_cropmarks_active()) return cropmarks_y;
+    int h = MIN(os.y_ex, os.x_ex * photo_crop_h / photo_crop_w);
+    int y = os.y0 + (os.y_ex - h) / 2;
+    return (y << 16) | (y + h - 1);
+}
 
 void crop_set_dirty(int value)
 {
@@ -271,18 +300,20 @@ static void cropmarks_clear_last_frame()
 /* only for bitmap cropmarks: if there are any overriden cropmarks, show where they are */
 static void cropmarks_draw_frame()
 {
-    if (cropmarks_x != -1 && cropmarks_y != -1)
+    int crop_x = cropmarks_get_x();
+    int crop_y = cropmarks_get_y();
+    if (crop_x != -1 && crop_y != -1)
     {
-        int x1 = (cropmarks_x >> 16);
-        int x2 = (cropmarks_x & 0xFFFF);
-        int y1 = (cropmarks_y >> 16);
-        int y2 = (cropmarks_y & 0xFFFF);
+        int x1 = (crop_x >> 16);
+        int x2 = (crop_x & 0xFFFF);
+        int y1 = (crop_y >> 16);
+        int y2 = (crop_y & 0xFFFF);
         bmp_draw_rect(COLOR_GRAY(70), x1, y1, x2-x1, y2-y1);
         bmp_draw_rect(COLOR_BLACK, x1-1, y1-1, x2-x1+2, y2-y1+2);
         //~ draw_line(x1,y1,x2,y2,COLOR_RED);
         //~ draw_line(x1,y2,x2,y1,COLOR_RED);
-        cropmarks_last_drawn_x = cropmarks_x;
-        cropmarks_last_drawn_y = cropmarks_y;
+        cropmarks_last_drawn_x = crop_x;
+        cropmarks_last_drawn_y = crop_y;
     }
 }
 
@@ -291,13 +322,13 @@ static int cropmarks_last_y = -1;
 
 static int cropmarks_frame_changed()    /* changed since last call to cropmarks_frame_save */
 {
-    return (cropmarks_last_x != cropmarks_x) || (cropmarks_last_y != cropmarks_y);
+    return (cropmarks_last_x != cropmarks_get_x()) || (cropmarks_last_y != cropmarks_get_y());
 }
 
 static void cropmarks_frame_save()
 {
-    cropmarks_last_x = cropmarks_x;
-    cropmarks_last_y = cropmarks_y;
+    cropmarks_last_x = cropmarks_get_x();
+    cropmarks_last_y = cropmarks_get_y();
 }
 
 static int should_use_default_cropmarks()
@@ -394,7 +425,7 @@ static int cropmark_cache_get_signature()
     int sig = 
         (
             should_use_default_cropmarks() 
-                ? (cropmarks_x * 1601 + cropmarks_y * 481)          /* default cropmarks: they get burned in the bvram mirror */
+                ? (cropmarks_get_x() * 1601 + cropmarks_get_y() * 481 + photo_crop_style * 7919) /* default cropmarks: they get burned in the bvram mirror */
                 : (crop_index * 13579 + crop_enabled * 14567)       /* bitmap cropmarks: only the bitmap gets burned in the bvram mirror */
         )
         + (hdmi_code + EXT_MONITOR_RCA) * 315 +                     /* force redraw when changing display type (LCD, HDMI, SD) */
@@ -482,12 +513,18 @@ static void FAST default_movie_cropmarks()
 {
     if (!get_global_draw()) return;
     if (!lv) return;
-    if (!is_movie_mode())
+
+    static int photo_crop_drawn = 0;
+    int photo = !is_movie_mode();
+    int style = photo ? photo_crop_style : PHOTO_CROPMARKS_BLACK;
+
+    if (photo && !photo_cropmarks_active() && !photo_crop_drawn)
     {
         /* no default cropmarks in photo mode */
         bvram_mirror_clear();
         return;
     }
+    photo_crop_drawn = photo_cropmarks_active();
     
     int x,y;
     uint8_t * const bvram = bmp_vram();
@@ -496,10 +533,16 @@ static void FAST default_movie_cropmarks()
     get_yuv422_vram();
     if (!bvram_mirror) return;
 
-    int crop_x = cropmarks_x;
-    int crop_y = cropmarks_y;
+    int crop_x = cropmarks_get_x();
+    int crop_y = cropmarks_get_y();
     
-    if(crop_x == -1 || crop_y == -1)
+    if (photo && !photo_crop_drawn)
+    {
+        /* nothing to draw, only erase the old ones */
+        crop_x = (os.x0 << 16) | os.x_max;
+        crop_y = (os.y0 << 16) | os.y_max;
+    }
+    else if(crop_x == -1 || crop_y == -1)
     {
         if(video_mode_resolution > 1) // 4:3
         {
@@ -535,6 +578,16 @@ static void FAST default_movie_cropmarks()
                 /* border pixels should be brighter, to be visible in dark */
                 int border = (x > x1-2 && x < x2+2 && y > y1-2 && y < y2+2);
                 newcolor = border ? COLOR_GRAY(70) : COLOR_BLACK;
+
+                if (!border && style == PHOTO_CROPMARKS_FRAME)
+                    newcolor = 0;
+
+                /* no real transparency on some cameras: hide every other pixel */
+                if (!border && style == PHOTO_CROPMARKS_DIMMED && ((x ^ y) & 1))
+                {
+                    newcolor = 0;
+                    newcolor_with_flag = 0x80;
+                }
             }
             
             if (newcolor)
@@ -570,6 +623,14 @@ void set_movie_cropmarks(int x, int y, int w, int h)
     h = COERCE(h, 0, os.y_max-4 - y);
     cropmarks_x = (x << 16) | (x + w);
     cropmarks_y = (y << 16) | (y + h);
+}
+
+void set_photo_cropmarks(int ratio_w, int ratio_h, int style)
+{
+    photo_crop_w = ratio_w;
+    photo_crop_h = ratio_h;
+    photo_crop_style = style;
+    crop_set_dirty(2);
 }
 
 void reset_movie_cropmarks()

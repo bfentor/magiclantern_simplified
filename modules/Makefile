@@ -46,6 +46,7 @@ ML_MODULES = \
     arkanoid \
     deflick \
     img_name \
+    imgcrop \
     lua \
     bench \
     selftest \

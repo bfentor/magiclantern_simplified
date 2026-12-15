@@ -26,6 +26,7 @@ Please don't report problems with this fork to the Magic Lantern team.
 | Correct frame rate in raw video files | confirmed on camera |
 | No false error message after raw recording | used on camera |
 | Zebras, false colour, spotmeter, histogram, waveform, vectorscope | enabled, barely tested, off by default |
+| Photo crop: stills in other shapes (see below) | used on camera |
 
 Not possible with this build: 4K, cropped raw modes, compressed raw, sound in
 raw video, frame rate override.
@@ -40,6 +41,22 @@ raw video, frame rate override.
 
 In the raw player, the trash button and the "Del" item **permanently delete
 the clip** on the second press.
+
+## Photo crop
+
+The `imgcrop` module (Modules menu) shoots stills in other shapes: 1:1, 16:9,
+2.39:1, 65:24 and so on. It shows the frame in LiveView and crops each photo
+after it is taken:
+
+- **JPEG:** the photo is replaced by the crop, without recompression, a few
+  seconds after it is taken. What is outside the frame is lost. The camera's
+  own viewer can keep showing the uncropped photo until the camera is
+  restarted.
+- **RAW (CR2):** the crop goes into a small XMP file next to the photo, for
+  programs such as Lightroom. The CR2 is not changed.
+
+For 1:1, 4:3 and 16:9, Canon's own Aspect ratio setting (LiveView) is instant
+and is the better choice. Photos Canon already cropped are left alone.
 
 ## Converting raw clips
 
