@@ -27,6 +27,7 @@ Please don't report problems with this fork to the Magic Lantern team.
 | No false error message after raw recording | used on camera |
 | Zebras, false colour, spotmeter, histogram, waveform, vectorscope | enabled, barely tested, off by default |
 | Photo crop: stills in other shapes (see below) | used on camera |
+| Overlays no longer vanish when Canon redraws its display | not yet tested on camera |
 
 Not possible with this build: 4K, cropped raw modes, compressed raw, sound in
 raw video, frame rate override.

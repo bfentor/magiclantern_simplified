@@ -255,6 +255,44 @@ indexed_to_rgba(uint32_t *dst, const uint8_t *src, int w, int h, int pitch)
         }
     }
 }
+
+// There is no layer of our own on this camera: our overlay is copied into
+// Canon's, and Canon redraws parts of it whenever its own display changes
+// (exposure values, AF frame, after a shot...).  That erases our overlay,
+// and since nothing changed on our side, it stayed erased until ML happened
+// to draw again: static overlays (cropmarks, info bars) seemed to vanish.
+//
+// So check a sample of pixels on every pass: every 8th row and column,
+// starting somewhere else each time, so that all of them get checked
+// within 64 passes (1.3 s).  Anything Canon draws is caught in one pass.
+static int overlay_was_overwritten(void)
+{
+    if (rgb_vram_info == NULL || bmp_vram_indexed == NULL)
+        return 0;
+
+    static unsigned pass = 0;
+    pass++;
+
+    const uint32_t *rgb = (const uint32_t *)rgb_vram_info->bitmap_data;
+    const uint8_t *b = bmp_vram_indexed;
+
+    // the same area refresh_yuv_from_rgb() copies
+    int off = EXT_MONITOR_CONNECTED ? 0 : BMP_HDMI_OFFSET;
+    int w   = EXT_MONITOR_CONNECTED ? BMPPITCH : 720;
+    int h   = EXT_MONITOR_CONNECTED ? BMP_VRAM_SIZE / BMPPITCH : 480;
+
+    for (int y = pass & 7; y < h; y += 8)
+    {
+        int row = off + y * BMPPITCH;
+        for (int x = (pass >> 3) & 7; x < w; x += 8)
+        {
+            uint32_t c = b[row + x];
+            if (rgb[row + x] != indexed2rgbLUT[c < RGB_LUT_SIZE ? c : 4])
+                return 1;
+        }
+    }
+    return 0;
+}
 #endif
 
 void refresh_yuv_from_rgb(void)
@@ -376,6 +414,17 @@ void refresh_yuv_from_rgb_task(void *unused)
     #endif
     TASK_LOOP
     {
+        #ifdef FAST_OVERLAY_REFRESH
+        // Only where our copy replaces all of Canon's layer: elsewhere,
+        // Canon's graphics are meant to show, and erasing ours is normal.
+        if (!ml_refresh_display_needed && !ml_shutdown_requested &&
+            DISPLAY_IS_ON && overlay_replaces_canon() &&
+            overlay_was_overwritten())
+        {
+            ml_refresh_display_needed = 1;
+        }
+        #endif
+
         if (ml_refresh_display_needed && !ml_shutdown_requested && DISPLAY_IS_ON)
         {
             refresh_yuv_from_rgb();
