@@ -237,7 +237,9 @@ THUMB_FN(0xfe0ff03e, _memcpy_fast);
 
 // This one takes an array of (dst, src, len) structs, and a count.
 // Doesn't seem to be any faster even if you have multiple sections in the array.
-//THUMB_FN(0xfe0ff0e8, memcpy_fast_multiple);
+// Signature (from the code): (int channel, struct {dst, src, len} *entries, int count).
+// At most 8 entries per call (it checks), channel 0..3.  Waits until done.
+THUMB_FN(0xfe0ff0e8, memcpy_fast_multiple);
 
 // This is inside the rom block copied to Omar,
 // possibly it is bad to call it from ICU...

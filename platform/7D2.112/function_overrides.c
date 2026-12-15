@@ -205,6 +205,51 @@ void edmac_memcpy_res_unlock()
 {
 }
 
+// Copies h rows of w bytes.  The DMA copy takes up to 8 rows per call, and
+// we only give it 16-byte aligned addresses and lengths (it picks 8 or 16 byte
+// transfers with 32/64 byte bursts, and has no checks of its own).  Anything
+// else is copied by the CPU: slower, but right.
+int copy_rows_cpu_fallbacks = 0;
+
+static void copy_rows(uint8_t *dst, int dst_pitch,
+                      uint8_t *src, int src_pitch,
+                      int w, int h)
+{
+    extern int memcpy_fast_multiple(int channel, void *entries, int count);
+    struct { void *dst; void *src; size_t len; } rows[8];
+
+    int aligned = ((uintptr_t)dst % 16 == 0) && ((uintptr_t)src % 16 == 0)
+               && (dst_pitch % 16 == 0) && (src_pitch % 16 == 0) && (w % 16 == 0);
+
+    for (int y = 0; y < h; )
+    {
+        int n = MIN(h - y, 8);
+        int err = -1;
+        if (aligned)
+        {
+            for (int i = 0; i < n; i++)
+            {
+                rows[i].dst = dst + (y + i) * dst_pitch;
+                rows[i].src = src + (y + i) * src_pitch;
+                rows[i].len = w;
+            }
+            err = memcpy_fast_multiple(0, rows, n);
+        }
+        if (err != 0)
+        {
+            if (copy_rows_cpu_fallbacks++ == 0)
+            {
+                NotifyBox(5000, "RAW: slow frame copy (%d). Please report.", err);
+            }
+            for (int i = 0; i < n; i++)
+            {
+                memcpy(dst + (y + i) * dst_pitch, src + (y + i) * src_pitch, w);
+            }
+        }
+        y += n;
+    }
+}
+
 void* edmac_copy_rectangle_cbr_start(void *dst, void *src,
                                      int src_width, int src_x, int src_y,
                                      int dst_width, int dst_x, int dst_y,
@@ -233,17 +278,20 @@ void* edmac_copy_rectangle_cbr_start(void *dst, void *src,
     // Digic 6 cams do EDMAC ops from Omar.  Omar presumably can do it,
     // (and maybe we can trigger it from ICU), but so far we don't know how.
 
-    // These imply mlv_lite should have raw_info.pitch == (res_x * BPP/8)
-    if (src_width != dst_width || dst_width != w)
-        return NULL;
-
-    // These imply mlv_lite should have skip_x == 0
-    if (src_x != 0 || dst_x != 0)
-        return NULL;
-
-    dma_memcpy(dst + (dst_y * dst_width),
-               src + (src_y * src_width),
-               w * h);
+    if (src_width == dst_width && dst_width == w && src_x == 0 && dst_x == 0)
+    {
+        // full width: one block
+        dma_memcpy(dst + (dst_y * dst_width),
+                   src + (src_y * src_width),
+                   w * h);
+    }
+    else
+    {
+        // a narrower rectangle (black borders left out): row by row
+        copy_rows(dst + dst_y * dst_width + dst_x, dst_width,
+                  src + src_y * src_width + src_x, src_width,
+                  w, h);
+    }
 
     cbr_w(NULL); // clears edmac_active in mlv_lite
     return dst;

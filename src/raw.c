@@ -1058,7 +1058,14 @@ int raw_update_params_work()
         // Being in the black region should work, exact alignment may need correcting
         // for actual raw capture.
         skip_top    = 20;
-        skip_left   = 0; // we can't crop properly yet, so this must be 0
+        // 1080p (1984 wide): columns 0..143 and 1976..1983 are black
+        // (measured on a recording, 2026-12-15).  Frames are copied by DMA
+        // in 16-byte aligned rows (edmac_copy_rectangle_cbr_start() in
+        // platform/7D2.112/function_overrides.c), so the recording starts
+        // at column 128 (224 bytes) and runs to the end of the line
+        // (1984 = 3472 bytes): 1856 wide, 16 + 8 black columns left in.
+        // Other modes are not measured yet: full width, as before.
+        skip_left   = (!zoom && width == 1984) ? 128 : 0;
         #endif
 
         #ifdef CONFIG_200D
