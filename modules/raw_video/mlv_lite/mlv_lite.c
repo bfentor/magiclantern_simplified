@@ -1326,6 +1326,11 @@ static MENU_UPDATE_FUNC(h264_proxy_update)
         {
             MENU_SET_WARNING(MENU_WARN_ADVICE, "For best performance, record H.264 on SD. RAW is always saved on CF.");
         }
+
+        if (cam_7d2)
+        {
+            MENU_SET_WARNING(MENU_WARN_INFO, "REC starts Canon's video (with sound); RAW starts with it.");
+        }
     }
 }
 
@@ -1349,6 +1354,194 @@ static inline int use_h264_proxy()
 
     /* no known contraindications */
     return 1;
+}
+
+/* 7D2: ML can't start Canon's movie recording here (no CONFIG_MOVIE in this
+ * port), so with H.264 proxy the REC button goes to Canon, as usual, and RAW
+ * follows: it starts once Canon is recording, and stops when Canon stops.
+ * Canon's H.264 file then carries the sound from the camera's microphone input. */
+static inline int proxy_follows_canon()
+{
+    return cam_7d2 && use_h264_proxy();
+}
+
+static void raw_start_stop();
+
+/* What we know about Canon's recording.  ML's RECORDING_H264 can't be used
+ * here: it comes from PROP_MVR_REC_START, which the 7D2 port does not listen
+ * to (platform/7D2.112/property_whitelist.h), so it always says "not
+ * recording".
+ *
+ * What we see instead (camera tests, 2026-12-15): Canon's file number
+ * (PROP_FILE_NUMBER) goes up about 70 ms after REC, and its first frame
+ * follows about 0.1 s later; it does not change when recording stops.  While
+ * recording, Canon writes DCIM/100EOS7D/IMG_1234.DAT, renamed to
+ * IMG_1234.MOV when it is finished.  So:
+ *   start: the file number changes after REC
+ *   stop:  REC again, or the finished file IMG_1234.MOV appears (if the number
+ *          went on, Canon passed 4 GB and goes on in the next file). */
+static int proxy_start_pending = 0;     /* REC pressed, waiting for Canon */
+static int proxy_start_quiet = 0;       /* ... after a stop press: Canon may have
+                                         * stopped by itself and REC started it again */
+static int proxy_start_time = 0;        /* ms */
+static int proxy_fn_base = 0;           /* Canon's file number at REC */
+static uint64_t proxy_press_us = 0;
+static uint64_t proxy_canon_us = 0;     /* when Canon's file number changed */
+static int proxy_canon_recording = 0;   /* we think Canon is recording */
+static int proxy_raw_wanted = 0;        /* start RAW once our memory is back */
+static int proxy_raw_wanted_time = 0;
+static int proxy_raw_running = 0;       /* this RAW recording follows Canon's */
+static int proxy_number = 0;            /* number of the Canon file being recorded */
+static char proxy_canon_name[16];       /* name of its first file, without
+                                         * extension, e.g. IMG_1234 */
+static int proxy_poll_time = 0;
+static int proxy_done_time = 0;         /* when that number's finished file appeared */
+
+/* what happened, for ML/LOGS/PROXY.LOG; written to the card when RAW is idle */
+static char proxy_log[3072];
+static int proxy_log_len = 0;
+
+static void proxy_log_line(const char * line)
+{
+    int room = (int) sizeof(proxy_log) - proxy_log_len;
+    if (room < 200) return;
+    int t = get_ms_clock();
+    snprintf(proxy_log + proxy_log_len, room, "%d.%03d %s\n", t / 1000, t % 1000, line);
+    proxy_log_len += strlen(proxy_log + proxy_log_len);
+}
+
+#define proxy_log_add(...) do { \
+    char _line[160]; \
+    snprintf(_line, sizeof(_line), __VA_ARGS__); \
+    proxy_log_line(_line); \
+} while (0)
+
+static void proxy_log_write()
+{
+    if (!proxy_log_len) return;
+    FILE * f = FIO_CreateFileOrAppend("ML/LOGS/PROXY.LOG");
+    if (f)
+    {
+        FIO_WriteFile(f, proxy_log, proxy_log_len);
+        FIO_CloseFile(f);
+    }
+    proxy_log_len = 0;
+}
+
+static int proxy_next_number(int number)
+{
+    return number % 9999 + 1;   /* 9999 is followed by 1 */
+}
+
+static int proxy_movie_type(const char * ext)
+{
+    return streq(ext, ".MOV") || streq(ext, ".MP4");
+}
+
+/* Canon's movie file with this number, if it exists (MOV or MP4).  The prefix
+ * ML reads (PROP_FILE_PREFIX) is not always the one Canon uses (here it said
+ * NA9A, while the files were IMG_), so we remember the prefix we have seen,
+ * and if needed look through the folder for any name with this number. */
+static char proxy_prefix[8] = "";
+
+static int proxy_canon_file(int number, char * path, int path_size, int scan)
+{
+    if (number <= 0) return 0;
+
+    const char * dir = get_dcim_dir();
+    const char * prefixes[4] = { proxy_prefix, "IMG_", "MVI_", get_file_prefix() };
+    const char * types[2] = { "MOV", "MP4" };
+    for (int i = 0; i < 4; i++)
+    {
+        if (strlen(prefixes[i]) != 4) continue;
+        int seen = 0;
+        for (int k = 0; k < i; k++)
+        {
+            if (streq(prefixes[k], prefixes[i])) seen = 1;
+        }
+        if (seen) continue;
+
+        for (int j = 0; j < 2; j++)
+        {
+            snprintf(path, path_size, "%s/%s%04d.%s", dir, prefixes[i], number, types[j]);
+            uint32_t size = 0;
+            if (FIO_GetFileSize(path, &size) == 0)
+            {
+                snprintf(proxy_prefix, sizeof(proxy_prefix), "%s", prefixes[i]);
+                return 1;
+            }
+        }
+    }
+
+    if (!scan) return 0;
+
+    /* some other prefix: look through the folder */
+    char digits[8];
+    snprintf(digits, sizeof(digits), "%04d", number);
+    int found = 0;
+    struct fio_file * file = alloc_fio_file();
+    if (!file) return 0;
+    struct fio_dirent * dirent = FIO_FindFirstEx(dir, file);
+    if (!IS_ERROR(dirent))
+    {
+        do
+        {
+            struct file_info info = convert_fio_file_info(file);
+            if (info.mode & ATTR_DIRECTORY) continue;
+            if (strlen(info.name) != 12 || strncmp(info.name + 4, digits, 4)) continue;
+            if (!proxy_movie_type(info.name + 8)) continue;
+            snprintf(path, path_size, "%s/%s", dir, info.name);
+            info.name[4] = 0;
+            snprintf(proxy_prefix, sizeof(proxy_prefix), "%s", info.name);
+            found = 1;
+        }
+        while (!found && FIO_FindNextEx(dirent, file) == 0);
+        FIO_FindClose(dirent);
+    }
+    free(file);
+    return found;
+}
+
+/* Canon's file name prefix (IMG_, MVI_, or the user's own): from the
+ * previous file, as ML's PROP_FILE_PREFIX does not match it here */
+static void proxy_learn_prefix(int number)
+{
+    if (proxy_prefix[0] || number <= 0) return;
+
+    const char * prefixes[4] = { "IMG_", "MVI_", "_MG_", get_file_prefix() };
+    const char * types[4] = { "JPG", "CR2", "MOV", "MP4" };
+    char path[FIO_MAX_PATH_LENGTH];
+    for (int i = 0; i < 4; i++)
+    {
+        if (strlen(prefixes[i]) != 4) continue;
+        for (int j = 0; j < 4; j++)
+        {
+            snprintf(path, sizeof(path), "%s/%s%04d.%s", get_dcim_dir(), prefixes[i], number, types[j]);
+            uint32_t size = 0;
+            if (FIO_GetFileSize(path, &size) == 0)
+            {
+                snprintf(proxy_prefix, sizeof(proxy_prefix), "%s", prefixes[i]);
+                proxy_log_add("file name prefix %s (from %s)", proxy_prefix, path);
+                return;
+            }
+        }
+    }
+}
+
+static void proxy_set_name(int number)
+{
+    proxy_number = number;
+    snprintf(proxy_canon_name, sizeof(proxy_canon_name), "%s%04d",
+        proxy_prefix[0] ? proxy_prefix : "IMG_", number);
+}
+
+static void proxy_wait_for_canon(int quiet)
+{
+    proxy_fn_base = get_shooting_card()->file_number;
+    proxy_start_pending = 1;
+    proxy_start_quiet = quiet;
+    proxy_start_time = get_ms_clock();
+    proxy_press_us = get_us_clock();
 }
 
 static void * alloc_fullsize_buffer(struct memSuite * mem_suite, int fullres_buf_size)
@@ -2077,6 +2270,122 @@ unsigned int raw_rec_polling_cbr(unsigned int unused)
         realloc = 0;
         give_semaphore(settings_sem);
         gui_uilock(UILOCK_NONE);
+    }
+
+    if (proxy_follows_canon())
+    {
+        int t = get_ms_clock();
+        int fn = get_shooting_card()->file_number;
+
+        /* REC was pressed: Canon takes a new file number when it starts */
+        if (proxy_start_pending)
+        {
+            if (fn > 0 && fn != proxy_fn_base)
+            {
+                proxy_start_pending = 0;
+                proxy_canon_recording = 1;
+                proxy_canon_us = get_us_clock();
+                proxy_learn_prefix(proxy_fn_base);
+                proxy_set_name(fn);
+                proxy_done_time = 0;
+                proxy_poll_time = t;
+                proxy_raw_wanted = 1;
+                proxy_raw_wanted_time = t;
+                realloc = 1;    /* take the memory Canon left */
+                proxy_log_add("Canon file number %d -> %d, %d ms after REC%s", proxy_fn_base, fn,
+                    (int)((proxy_canon_us - proxy_press_us) / 1000),
+                    proxy_start_quiet ? " (Canon had stopped; REC started a new movie)" : "");
+                if (proxy_start_quiet)
+                {
+                    NotifyBox(5000, "Canon had stopped. New clip started.");
+                }
+            }
+            else if (t - proxy_start_time > (proxy_start_quiet ? 3000 : 8000))
+            {
+                proxy_start_pending = 0;
+                realloc = 1;
+                if (!proxy_start_quiet)
+                {
+                    proxy_log_add("Canon's file number stayed %d for 8 s", fn);
+                    NotifyBox(5000, "Canon did not start recording.");
+                }
+            }
+        }
+
+        /* our memory is only taken back when Canon's GUI is idle */
+        if (proxy_raw_wanted && realloc && t - proxy_raw_wanted_time > 3000)
+        {
+            proxy_raw_wanted = 0;
+            proxy_log_add("no memory for RAW after 3 s (gui_state %d, RAW state %d)", gui_state, raw_recording_state);
+            NotifyBox(5000, "H.264 proxy: RAW could not get memory.");
+        }
+
+        /* we have our memory back: start RAW */
+        if (proxy_raw_wanted && RAW_IS_IDLE && !realloc)
+        {
+            proxy_raw_wanted = 0;
+            if (!proxy_canon_recording)
+            {
+                /* Canon stopped before we got here */
+            }
+            else if (shoot_mem_suite || srm_mem_suite)
+            {
+                proxy_log_add("RAW starts");
+                proxy_raw_running = 1;
+                raw_start_stop();
+            }
+            else
+            {
+                proxy_log_add("no memory left for RAW");
+                NotifyBox(5000, "H.264 proxy: no memory left for RAW.");
+            }
+        }
+
+        /* while Canon records: every 500 ms, see whether its file is finished */
+        if (proxy_canon_recording && t - proxy_poll_time >= 500)
+        {
+            proxy_poll_time = t;
+
+            char path[FIO_MAX_PATH_LENGTH];
+            if (proxy_done_time == 0 && proxy_canon_file(proxy_number, path, sizeof(path), 0))
+            {
+                proxy_done_time = t;
+                proxy_log_add("%s is finished", path);
+            }
+            if (proxy_done_time)
+            {
+                if (fn > 0 && fn != proxy_number)
+                {
+                    /* past 4 GB: Canon goes on with the next number */
+                    proxy_log_add("Canon goes on as number %d", fn);
+                    proxy_number = fn;
+                    proxy_done_time = 0;
+                }
+                else if (t - proxy_done_time > 2000)
+                {
+                    proxy_log_add("Canon stopped");
+                    proxy_canon_recording = 0;
+                }
+            }
+        }
+
+        /* Canon stopped: stop RAW too */
+        if (proxy_raw_running && !proxy_canon_recording)
+        {
+            if (RAW_IS_RECORDING)
+            {
+                raw_start_stop();
+            }
+            else if (RAW_IS_IDLE)
+            {
+                proxy_raw_running = 0;
+            }
+        }
+
+        if (RAW_IS_IDLE && !proxy_start_pending && !proxy_raw_wanted)
+        {
+            proxy_log_write();
+        }
     }
 
     /* update settings when changing video modes (outside menu) */
@@ -3000,7 +3309,12 @@ static char* get_next_raw_movie_file_name()
 
     for (int number = 0 ; number < 100; number++)
     {
-        if (use_h264_proxy())
+        if (proxy_follows_canon() && proxy_canon_name[0] && number == 0)
+        {
+            /* same name as Canon's file: IMG_1234.MOV -> IMG_1234.MLV */
+            snprintf(filename, sizeof(filename), "%s/%s.MLV", get_cf_dcim_dir(), proxy_canon_name);
+        }
+        else if (use_h264_proxy())
         {
             /**
              * Try to match Canon movie file names
@@ -3163,6 +3477,24 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&rtci_hdr);
         fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&wbal_hdr);
         fail |= mlv_write_vers_blocks(f, mlv_start_timestamp);
+
+        if (proxy_follows_canon() && proxy_canon_recording && proxy_canon_us)
+        {
+            /* lets the importer line up Canon's H.264 (and its sound) with
+             * the RAW frames: times relative to this clip's timestamps.
+             * "started" is when Canon's file appeared on the card. */
+            struct { mlv_info_hdr_t hdr; char text[128]; } info;
+            memset(&info, 0, sizeof(info));
+            mlv_set_type((mlv_hdr_t *)&info, "INFO");
+            info.hdr.blockSize = sizeof(info);
+            info.hdr.timestamp = 0;
+            snprintf(info.text, sizeof(info.text),
+                "h264_proxy: canon_rec_starting_us=%d canon_rec_started_us=%d canon_number=%d canon_name=%s",
+                (int)(int64_t)(proxy_press_us - mlv_start_timestamp),
+                (int)(int64_t)(proxy_canon_us - mlv_start_timestamp),
+                proxy_number, proxy_canon_name);
+            fail |= !mlv_write_hdr(f, (mlv_hdr_t *)&info);
+        }
     }
     
     /* write all queued blocks, if any */
@@ -3444,7 +3776,7 @@ void raw_video_rec_task(uint32_t card_index)
         pre_record_triggered = !pre_record && !rec_trigger;
         pre_record_first_frame = 0;
 
-        if (use_h264_proxy())
+        if (use_h264_proxy() && !proxy_follows_canon())
         {
             /* Canon's memory layout WILL change - free our buffers now */
             free_buffers();
@@ -3814,7 +4146,7 @@ abort:
 
 abort_and_check_early_stop:
 
-            if (!RECORDING_H264 && card_index == 0)
+            if (!RECORDING_H264 && !proxy_raw_running && card_index == 0)
             {
                 /* faster writing speed that way */
                 PauseLiveView();
@@ -3854,7 +4186,7 @@ abort_and_check_early_stop:
 
     set_recording_custom(CUSTOM_RECORDING_NOT_RECORDING);
 
-    if (!RECORDING_H264 && card_index == 0)
+    if (!RECORDING_H264 && !proxy_raw_running && card_index == 0)
     {
         /* faster writing speed that way */
         PauseLiveView();
@@ -3994,7 +4326,13 @@ cleanup:
         /* re-enable powersaving  */
         powersave_permit();
 
-        if (use_h264_proxy() && RECORDING_H264 &&
+        if (proxy_follows_canon() && proxy_canon_recording)
+        {
+            /* RAW stopped by itself (card full, ...); Canon goes on */
+            proxy_log_add("RAW stopped by itself; Canon goes on");
+            NotifyBox(5000, "RAW stopped. Press REC to stop H.264.");
+        }
+        else if (use_h264_proxy() && RECORDING_H264 &&
             get_current_dialog_handler() != &ErrCardForLVApp_handler)
         {
             /* stop H.264 recording */
@@ -4259,6 +4597,44 @@ unsigned int raw_rec_keypress_cbr(unsigned int key)
         {
             /* not initialized; block the event */
             return 0;
+        }
+
+        if (proxy_follows_canon())
+        {
+            /* pressed again soon after stopping: that starts Canon again */
+            int restart = proxy_start_pending && proxy_start_quiet && !proxy_canon_recording;
+
+            if (!restart && (proxy_canon_recording || proxy_start_pending || !RAW_IS_IDLE))
+            {
+                /* Canon stops; so does RAW */
+                proxy_log_add("REC: stop (RAW %s)", RAW_IS_RECORDING ? "recording" : RAW_IS_IDLE ? "idle" : "busy");
+                proxy_canon_recording = 0;
+                proxy_raw_wanted = 0;
+                if (RAW_IS_RECORDING)
+                {
+                    raw_start_stop();
+                }
+                /* if Canon had already stopped by itself, this press starts
+                 * a new movie: then RAW follows that one */
+                proxy_wait_for_canon(1);
+            }
+            else
+            {
+                /* Canon needs memory to start recording: give ours back,
+                 * we take what is left once it has started */
+                if (RAW_IS_IDLE)
+                {
+                    take_semaphore(settings_sem, 0);
+                    free_buffers();
+                    give_semaphore(settings_sem);
+                }
+                proxy_canon_name[0] = 0;
+                proxy_log_add("REC: start; Canon's file number %d, folder %s", get_shooting_card()->file_number, get_dcim_dir());
+                proxy_wait_for_canon(0);
+            }
+
+            /* the press goes to Canon */
+            return 1;
         }
 
         switch(raw_recording_state)
