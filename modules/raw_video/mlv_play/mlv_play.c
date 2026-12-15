@@ -996,7 +996,36 @@ static mlv_xref_hdr_t *mlv_play_load_index(char *base_filename)
     return block_hdr;
 }
 
-static void mlv_play_save_index(char *base_filename, mlv_file_hdr_t *ref_file_hdr, int fileCount, frame_xref_t *index, int entries)
+/* index in the format of an XREF block, as mlv_play_load_index returns it */
+static mlv_xref_hdr_t *mlv_play_make_xref(frame_xref_t *index, uint32_t entries)
+{
+    uint32_t size = sizeof(mlv_xref_hdr_t) + entries * sizeof(mlv_xref_t);
+    mlv_xref_hdr_t *hdr = fio_malloc(size);
+
+    if (!hdr)
+    {
+        return NULL;
+    }
+
+    memset(hdr, 0x00, size);
+    memcpy(hdr->blockType, "XREF", 4);
+    hdr->blockSize = size;
+    hdr->entryCount = entries;
+
+    mlv_xref_t *xrefs = (mlv_xref_t *)&(((uint8_t*)hdr)[sizeof(mlv_xref_hdr_t)]);
+    for (uint32_t entry = 0; entry < entries; entry++)
+    {
+        xrefs[entry].frameOffset = index[entry].frameOffset;
+        xrefs[entry].fileNumber = index[entry].fileNumber;
+        xrefs[entry].frameType = index[entry].frameType;
+    }
+
+    return hdr;
+}
+
+/* Saving the index only makes the next start faster: if it fails (card
+ * full), play anyway, and don't leave a broken index file behind. */
+static void mlv_play_save_index(char *base_filename, mlv_file_hdr_t *ref_file_hdr, int fileCount, mlv_xref_hdr_t *xref)
 {
     char filename[128];
     FILE *out_file = NULL;
@@ -1020,74 +1049,20 @@ static void mlv_play_save_index(char *base_filename, mlv_file_hdr_t *ref_file_hd
     file_hdr.audioFrameCount = 0;
     file_hdr.fileNum = fileCount + 1;
     
-    FIO_WriteFile(out_file, &file_hdr, sizeof(mlv_file_hdr_t));
+    /* then the XREF block, with all its entries */
+    int ok =
+        FIO_WriteFile(out_file, &file_hdr, sizeof(mlv_file_hdr_t)) == sizeof(mlv_file_hdr_t) &&
+        FIO_WriteFile(out_file, xref, xref->blockSize) == (int32_t)xref->blockSize;
 
-    /* now write XREF block */
-    mlv_xref_hdr_t hdr;
-    
-    memset(&hdr, 0x00, sizeof(mlv_xref_hdr_t));
-    memcpy(hdr.blockType, "XREF", 4);
-    hdr.blockSize = sizeof(mlv_xref_hdr_t) + entries * sizeof(mlv_xref_t);
-    hdr.entryCount = entries;
-    
-    if(FIO_WriteFile(out_file, &hdr, sizeof(mlv_xref_hdr_t)) != sizeof(mlv_xref_hdr_t))
-    {
-        FIO_CloseFile(out_file);
-        return;
-    }
-    
-    uint32_t last_pct = 0;
-    mlv_play_progressbar(0, "");
-    
-    /* allocate at least 512 byte */
-    uint32_t entry_count = (512 / sizeof(mlv_xref_t)) + 1;
-    mlv_xref_t *buffer = malloc(sizeof(mlv_xref_t) * entry_count);
-    
-    if(!buffer)
-    {
-        FIO_CloseFile(out_file);
-        return;
-    }
-    
-    /* and then the single entries */
-    for(int entry = 0; entry < entries; entry++)
-    {
-        uint32_t buffer_pos = entry % entry_count;
-        mlv_xref_t *field = &buffer[buffer_pos];
-        uint32_t pct = (entry * 100) / entries;
-        
-        if(last_pct != pct)
-        {
-            char msg[36];
-            
-            snprintf(msg, sizeof(msg), "Saving index (%d entries)...", entries);
-            mlv_play_progressbar(pct, msg);
-            last_pct = pct;
-        }
-        memset(field, 0x00, sizeof(mlv_xref_t));
-        
-        field->frameOffset = index[entry].frameOffset;
-        field->fileNumber = index[entry].fileNumber;
-        field->frameType = index[entry].frameType;
-        
-        if((buffer_pos + 1) == entry_count || ((entry + 1) == entries))
-        {
-            int32_t write_size = (buffer_pos + 1) * sizeof(mlv_xref_t);
-            
-            if(FIO_WriteFile(out_file, buffer, write_size) != write_size)
-            {
-                free(buffer);
-                FIO_CloseFile(out_file);
-                return;
-            }
-        }
-    }
-    
-    free(buffer);
     FIO_CloseFile(out_file);
+
+    if (!ok)
+    {
+        FIO_RemoveFile(filename);
+    }
 }
 
-static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t chunk_count)
+static mlv_xref_hdr_t *mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t chunk_count)
 {
     frame_xref_t *frame_xref_table = NULL;
     uint32_t frame_xref_entries = 0;
@@ -1115,7 +1090,7 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
             mlv_hdr_t buf;
             uint64_t timestamp = 0;
             
-            uint32_t pct = ((position / 10) / (size / 1000));
+            uint32_t pct = (size >= 1000) ? ((position / 10) / (size / 1000)) : 0;
             
             if(last_pct != pct)
             {
@@ -1130,17 +1105,9 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
             
             if(read != sizeof(mlv_hdr_t))
             {
-                if(read <= 0)
-                {
-                    break;
-                }
-                else
-                {
-                    bmp_printf(FONT_MED, 30, 190, "File #%d ends prematurely, %d bytes read", chunk, read);
-                    beep();
-                    msleep(2000);
-                    return;
-                }
+                /* end of file; a few bytes too short to be a block can be
+                 * left when the card or the 4GB limit cut a block short */
+                break;
             }
             
             /* unexpected block header size? */
@@ -1149,7 +1116,14 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
                 bmp_printf(FONT_MED, 30, 190, "Invalid header size: %d bytes at 0x%08X", buf.blockSize, position);
                 beep();
                 msleep(2000);
-                return;
+                free(frame_xref_table);
+                return NULL;
+            }
+
+            /* last block cut off, e.g. the card filled up while recording: skip it */
+            if(position + buf.blockSize > size)
+            {
+                break;
             }
 
             /* file header */
@@ -1166,7 +1140,8 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
                     bmp_printf(FONT_MED, 30, 190, "File ends prematurely during MLVI");
                     beep();
                     msleep(2000);
-                    return;
+                    free(frame_xref_table);
+                    return NULL;
                 }
 
                 /* is this the first file? */
@@ -1182,7 +1157,8 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
                         bmp_printf(FONT_MED, 30, 190, "Error: GUID within the file chunks mismatch!");
                         beep();
                         msleep(2000);
-                        return;
+                        free(frame_xref_table);
+                        return NULL;
                     }
                 }
                 
@@ -1217,8 +1193,23 @@ static void mlv_play_build_index(char *filename, FILE **chunk_files, uint32_t ch
         }
     }
     
+    /* interrupted: the index is incomplete, don't keep it */
+    if(ml_shutdown_requested)
+    {
+        free(frame_xref_table);
+        return NULL;
+    }
+
     mlv_play_xref_sort(frame_xref_table, frame_xref_entries);
-    mlv_play_save_index(filename, &main_header, chunk_count, frame_xref_table, frame_xref_entries);
+    mlv_xref_hdr_t *xref = mlv_play_make_xref(frame_xref_table, frame_xref_entries);
+    free(frame_xref_table);
+
+    if (xref)
+    {
+        mlv_play_save_index(filename, &main_header, chunk_count, xref);
+    }
+
+    return xref;
 }
 
 static mlv_xref_hdr_t *mlv_play_get_index(char *filename, FILE **chunk_files, uint32_t chunk_count)
@@ -1233,9 +1224,9 @@ static mlv_xref_hdr_t *mlv_play_get_index(char *filename, FILE **chunk_files, ui
     
     bmp_printf(FONT_LARGE, 30, 100, "Preparing:", filename);
     bmp_printf(FONT_MED, 40, 100 + font_large.height + 1, filename);
-    mlv_play_build_index(filename, chunk_files, chunk_count);
-    
-    return mlv_play_load_index(filename);
+
+    /* use the index we built: saving it may fail */
+    return mlv_play_build_index(filename, chunk_files, chunk_count);
 }
 
 static unsigned int mlv_play_is_raw(FILE *f)

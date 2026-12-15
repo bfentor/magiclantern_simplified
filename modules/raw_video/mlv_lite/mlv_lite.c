@@ -3201,6 +3201,18 @@ int write_mlv_chunk_headers(FILE *f, int chunk, int card_index)
 
 static GUARDED_BY(RawRecTask) int file_size_limit = 0;         /* have we run into the 4GB limit? */
 static GUARDED_BY(RawRecTask) int mlv_chunk = 0;               /* MLV chunk index from header */
+static GUARDED_BY(RawRecTask) int card_full[CARD_COUNT] = {0}; /* card filled up during this recording */
+
+/* Switching to a new chunk failed after the previous one was finished, i.e.
+ * already closed: forget it, so nobody writes to or closes it again, and
+ * write nothing more in this recording. */
+static REQUIRES(RawRecTask)
+int chunk_switch_failed(FILE **pf, int card_index)
+{
+    *pf = NULL;
+    card_full[card_index] = 1;
+    return 0;
+}
 
 /* update the frame count and close the chunk */
 static REQUIRES(RawRecTask)
@@ -3217,6 +3229,38 @@ void finish_chunk(FILE *f, int card_index)
     chunk_frame_count[card_index] = 0;
 }
 
+/* A write failed after writing part of the data: the file now ends in the
+ * middle of a block. Cover that part with a NULL block, so readers skip it.
+ * Only rewrites bytes that already exist, so this works on a full card.
+ * Returns 1 if the file now ends cleanly. */
+static REQUIRES(RawRecTask)
+int cover_incomplete_block(FILE *f, int card_index)
+{
+    int64_t start = written_chunk[card_index];
+    /* where the failed write stopped; the file size, in case the position wasn't advanced */
+    int64_t pos = FIO_SeekSkipFile(f, 0, SEEK_CUR);
+    int64_t size = FIO_SeekSkipFile(f, 0, SEEK_END);
+    int64_t end = MAX(pos, size);
+
+    if (end <= start)
+    {
+        return 1;   /* nothing was written */
+    }
+
+    mlv_hdr_t nul_hdr;
+    if (end - start < (int64_t) sizeof(nul_hdr) || end - start > 0xFFFFFFFF)
+    {
+        return 0;   /* can't be covered; readers will see a truncated block */
+    }
+
+    printf("Covering incomplete block (%d bytes).\n", (int)(end - start));
+    mlv_set_type(&nul_hdr, "NULL");
+    nul_hdr.blockSize = end - start;
+    nul_hdr.timestamp = 0;
+    FIO_SeekSkipFile(f, start, SEEK_SET);
+    return FIO_WriteFile(f, &nul_hdr, sizeof(nul_hdr)) == (int) sizeof(nul_hdr);
+}
+
 /* This saves a group of frames, also taking care of file splitting if required.
    Parameter num_frames is meant for counting the VIDF blocks for updating MLVI header.
  */
@@ -3224,6 +3268,11 @@ static REQUIRES(RawRecTask)
 int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_index)
 {
     FILE *f = *pf;
+
+    /* the card filled up and the file was closed off cleanly: writing more
+     * (e.g. queued blocks while stopping) would only damage its end */
+    if (card_full[card_index])
+        return 0;
     
     /* if we know there's a 4GB file size limit and we're about to exceed it, go ahead and make a new chunk */
     if (file_size_limit && written_chunk[card_index] + group_size > 0xFFFFFFFF)
@@ -3236,7 +3285,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         FILE* g = FIO_CreateFile(chunk_filename[card_index]);
 
         if (!g)
-            return 0;
+            return chunk_switch_failed(pf, card_index);
 
         file_hdr[card_index].fileNum = mlv_chunk;
         written_chunk[card_index] = write_mlv_chunk_headers(g, mlv_chunk, card_index);
@@ -3253,7 +3302,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
             FIO_CloseFile(g);
             FIO_RemoveFile(chunk_filename[card_index]);
             mlv_chunk--;
-            return 0;
+            return chunk_switch_failed(pf, card_index);
         }
     }
     
@@ -3267,6 +3316,11 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         if (written_chunk[card_index] + group_size < 0xFFFFFFFF)
         {
             printf("Failed before 4GB limit. Card full?\n");
+
+            /* end the file cleanly: all frames before this group are kept */
+            cover_incomplete_block(f, card_index);
+            card_full[card_index] = 1;
+
             /* don't try and write the remaining frames, the card is full */
             if (card_spanning)
                 take_semaphore(write_queue_sem, 0);
@@ -3283,23 +3337,14 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
         /* 5D2 does not write anything if the call failed, but 5D3 writes exactly 4294967295 */
         /* We need to write a null block to cover to the end of the file if anything was written */
         /* otherwise the file could end in the middle of a block */
-        int64_t pos = FIO_SeekSkipFile(f, 0, SEEK_CUR);
-        if (pos > written_chunk[card_index] + 1)
-        {
-            printf("Covering incomplete block.\n");
-            FIO_SeekSkipFile(f, written_chunk[card_index], SEEK_SET);
-            mlv_hdr_t nul_hdr;
-            mlv_set_type(&nul_hdr, "NULL");
-            nul_hdr.blockSize = MAX(sizeof(nul_hdr), pos - written_chunk[card_index]);
-            FIO_WriteFile(f, &nul_hdr, sizeof(nul_hdr));
-        }
+        cover_incomplete_block(f, card_index);
         
         finish_chunk(f, card_index);
         /* try to create a new chunk */
         get_next_chunk_file_name(raw_movie_filename, ++mlv_chunk, chunk_filename[card_index], card_index);
         printf("Creating new chunk: %s\n", chunk_filename[card_index]);
         FILE *g = FIO_CreateFile(chunk_filename[card_index]);
-        if (!g) return 0;
+        if (!g) return chunk_switch_failed(pf, card_index);
         
         file_hdr[card_index].fileNum = mlv_chunk;
         written_chunk[card_index] = write_mlv_chunk_headers(g, mlv_chunk, card_index);
@@ -3320,7 +3365,7 @@ int write_frames(FILE **pf, void *ptr, int group_size, int num_frames, int card_
             FIO_CloseFile(g);
             FIO_RemoveFile(chunk_filename[card_index]);
             mlv_chunk--;
-            return 0;
+            return chunk_switch_failed(pf, card_index);
         }
     }
     else
@@ -3361,6 +3406,7 @@ void raw_video_rec_task(uint32_t card_index)
     int fps = 1;
 
     written_total[card_index] = 0; /* in bytes */
+    card_full[card_index] = 0;
     writing_time[card_index] = 0;
     idle_time[card_index] = 0;
     measured_write_speeds[card_index] = 0;
@@ -3911,7 +3957,7 @@ abort_and_check_early_stop:
         }
     }
 
-    if (!written_total[card_index] || !f)
+    if (!written_total[card_index] || (!f && !card_full[card_index]))
     {
         bmp_printf( FONT_MED, 30, 110, 
             "Nothing saved, card full maybe."
