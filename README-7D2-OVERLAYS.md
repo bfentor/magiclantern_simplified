@@ -28,9 +28,12 @@ Please don't report problems with this fork to the Magic Lantern team.
 | Zebras, false colour, spotmeter, histogram, waveform, vectorscope | enabled, barely tested, off by default |
 | Photo crop: stills in other shapes (see below) | used on camera |
 | Overlays no longer vanish when Canon redraws its display | not yet tested on camera |
+| Sound with raw video: Canon's own video (with sound) is recorded alongside, see below | used on camera |
+| Black border left out of raw video: less data, so more height at the same card speed | used on camera |
+| Raw recording ends cleanly when the card is full, and the clip still plays | tested on a computer only |
 
-Not possible with this build: 4K, cropped raw modes, compressed raw, sound in
-raw video, frame rate override.
+Not possible with this build: 4K, cropped raw modes, compressed raw, 10/12-bit
+raw, sound inside the raw file, frame rate override.
 
 ## Install
 
@@ -58,6 +61,41 @@ after it is taken:
 
 For 1:1, 4:3 and 16:9, Canon's own Aspect ratio setting (LiveView) is instant
 and is the better choice. Photos Canon already cropped are left alone.
+
+## Sound with raw video
+
+Raw files can't hold sound on this camera, so Canon records its normal video
+(with sound, from the built-in or an external microphone) at the same time,
+and the sound is added when converting.
+
+1. RAW video menu: turn on **H.264 proxy** (one of the advanced items).
+2. Canon's menu: Sound recording on, movie format **MOV** (uncompressed
+   sound), and IPB rather than ALL-I, so Canon's video takes less card speed.
+3. Press REC as usual. Canon starts, the raw clip starts with it (about 0.2 s
+   later), and REC again stops both. The raw clip gets the same name as
+   Canon's video, e.g. `IMG_1234.MLV` and `IMG_1234.MOV`.
+4. Convert with `mlv2mp4.py IMG_1234.MLV --audio IMG_1234.MOV`. The sound is
+   lined up by matching the two pictures; `--audio-start` sets it by hand.
+
+Both recordings share one SD card, so leave some headroom in card speed.
+What happened is written to `ML/LOGS/PROXY.LOG`. If Canon stops by itself
+(card full, time limit), the raw clip stops too.
+
+## Raw video size
+
+In normal 1080p, the 7D2 reads the sensor with 3 pixels combined into one,
+which gives 1832 real pixels across (Canon's 1920 wide video is scaled up from
+the same readout) and up to 1048 lines. The height follows the aspect ratio
+set in the RAW video menu; what limits it is the card's write speed:
+
+| Aspect ratio | Picture | Data at 23.976 fps |
+|---|---|---|
+| 2.35:1 | 1832 x 790 | about 62 MB/s |
+| 16:9 | 1832 x 1044 | about 81 MB/s |
+
+The recorded frames are 1856 wide: 16 black columns on the left and 8 on the
+right are left in, so that every row can be copied with aligned DMA.
+`mlv2mp4.py` removes them.
 
 ## Converting raw clips
 
